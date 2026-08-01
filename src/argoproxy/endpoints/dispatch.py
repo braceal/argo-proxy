@@ -339,6 +339,110 @@ def _ensure_user_field(body: dict[str, Any], user: str) -> None:
         body["user"] = user
 
 
+def _has_cache_control(obj: Any) -> bool:
+    """Recursively detect any existing ``cache_control`` marker."""
+    if isinstance(obj, dict):
+        if "cache_control" in obj:
+            return True
+        return any(_has_cache_control(v) for v in obj.values())
+    if isinstance(obj, list):
+        return any(_has_cache_control(v) for v in obj)
+    return False
+
+
+_EPHEMERAL = {"type": "ephemeral"}
+
+
+def _mark_block(block: Any) -> bool:
+    """Add ephemeral cache_control to a content block dict. Returns True on success."""
+    if isinstance(block, dict) and "cache_control" not in block:
+        block["cache_control"] = dict(_EPHEMERAL)
+        return True
+    return False
+
+
+def _mark_message_content(msg: dict[str, Any]) -> bool:
+    """Add a cache breakpoint to the last content block of a message.
+
+    Normalizes string content into a single text block so a breakpoint can be
+    attached. Returns True if a breakpoint was placed.
+    """
+    content = msg.get("content")
+    if isinstance(content, str):
+        if not content:
+            return False
+        msg["content"] = [
+            {"type": "text", "text": content, "cache_control": dict(_EPHEMERAL)}
+        ]
+        return True
+    if isinstance(content, list) and content:
+        # Attach to the last block that can carry cache_control.
+        for block in reversed(content):
+            if isinstance(block, dict):
+                return _mark_block(block)
+    return False
+
+
+def _inject_anthropic_cache_breakpoints(body: dict[str, Any]) -> None:
+    """Auto-insert Anthropic prompt-caching breakpoints for Claude requests.
+
+    Anthropic caches the longest matching prefix in the order tools → system →
+    messages, with a hard limit of 4 ``cache_control`` breakpoints. Clients that
+    speak OpenAI/Google formats have no way to express cache breakpoints, so a
+    naive conversion sends every turn with a cold cache and pays full input
+    price. This mirrors the caching strategy used by first-party agent clients:
+
+      1. last tool definition          -> caches all tool schemas
+      2. end of the system block       -> caches tools + system prefix
+      3. last user message             -> caches conversation up to now
+      4. second-to-last user message   -> keeps a rolling prefix cache warm
+
+    Respects any breakpoints the client already supplied (no-op in that case),
+    and never exceeds Anthropic's 4-breakpoint limit.
+    """
+    # Respect explicit client-supplied breakpoints — do not second-guess them.
+    if _has_cache_control(body):
+        return
+
+    remaining = 4
+
+    # 1. Last tool definition (caches the entire tools prefix).
+    tools = body.get("tools")
+    if isinstance(tools, list) and tools and remaining > 0:
+        for tool in reversed(tools):
+            if isinstance(tool, dict) and _mark_block(tool):
+                remaining -= 1
+                break
+
+    # 2. End of system block (caches tools + system).
+    system = body.get("system")
+    if remaining > 0:
+        if isinstance(system, str) and system:
+            body["system"] = [
+                {"type": "text", "text": system, "cache_control": dict(_EPHEMERAL)}
+            ]
+            remaining -= 1
+        elif isinstance(system, list) and system:
+            for block in reversed(system):
+                if isinstance(block, dict) and _mark_block(block):
+                    remaining -= 1
+                    break
+
+    # 3 & 4. Last two user messages (rolling conversation-prefix cache).
+    messages = body.get("messages")
+    if isinstance(messages, list) and messages and remaining > 0:
+        user_idxs = [
+            i
+            for i, m in enumerate(messages)
+            if isinstance(m, dict) and m.get("role") == "user"
+        ]
+        for idx in reversed(user_idxs[-2:]):
+            if remaining <= 0:
+                break
+            if _mark_message_content(messages[idx]):
+                remaining -= 1
+
+
 _STREAMING_HEADERS: dict[str, str] = {
     "Content-Type": "text/event-stream",
     "Cache-Control": "no-cache",
@@ -565,6 +669,18 @@ def _build_pipeline(
 
     # Argo-specific post-conversion fixups (not part of shim transforms)
     _ensure_user_field(target_body, config.user)
+
+    # Auto-inject prompt-caching breakpoints for Claude/Anthropic targets.
+    # OpenAI/Google client formats cannot express cache_control, so without
+    # this every turn hits the upstream with a cold cache and pays full input
+    # price. No-op when the client already supplied breakpoints.
+    if target_provider == "anthropic":
+        try:
+            _inject_anthropic_cache_breakpoints(target_body)
+        except Exception as exc:  # never break a request over caching
+            log_warning(
+                f"cache breakpoint injection skipped: {exc}", context="dispatch"
+            )
 
     return pipeline, target_body
 
